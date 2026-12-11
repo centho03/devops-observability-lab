@@ -1,0 +1,243 @@
+# The monitoring stack on the monitor VM: Prometheus, Grafana, Elasticsearch,
+# Logstash and Kibana, run with Docker Compose. Safe to run repeatedly.
+- name: Run the monitoring stack
+  hosts: monitor
+  become: true
+  vars_files:
+    - ../secrets.yml
+    - roles/agents/defaults/main.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    monitoring_dir: /opt/monitoring
+    # Without a webhook the stack still starts; notifications just go nowhere.
+    alert_webhook: "{{ discord_webhook_url | default('http://127.0.0.1:9/no-webhook', true) }}"
+    # Without its own webhook, critical alerts use the normal one.
+    critical_webhook: "{{ discord_critical_webhook_url | default(alert_webhook, true) }}"
+  tasks:
+    - name: Install Docker Compose
+      ansible.builtin.apt:
+        name: docker-compose-v2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      register: compose_install
+      until: compose_install is succeeded
+      retries: 10
+      delay: 30
+
+    - name: Make the monitoring folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ monitoring_dir }}"
+        - "{{ monitoring_dir }}/prometheus"
+        - "{{ monitoring_dir }}/grafana"
+        - "{{ monitoring_dir }}/grafana/dashboards"
+        - "{{ monitoring_dir }}/logstash"
+
+    - name: Copy the Compose file
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../monitoring/docker-compose.yml"
+        dest: "{{ monitoring_dir }}/docker-compose.yml"
+        mode: "0644"
+
+    - name: Generate the Prometheus config
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../monitoring/prometheus/prometheus.yml.j2"
+        dest: "{{ monitoring_dir }}/prometheus/prometheus.yml"
+        mode: "0644"
+      register: prometheus_config
+
+    # Containers reach their own VM from the Compose subnet, which UFW would block.
+    - name: Let the monitoring containers scrape this VM
+      community.general.ufw:
+        rule: allow
+        from_ip: 172.30.0.0/24
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "9100"
+        - "8081"
+
+    # Secrets reach the containers through root-only files, never through Git.
+    # no_log keeps them out of Ansible's output.
+    - name: Write the Grafana secrets file
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/grafana/grafana.env"
+        mode: "0600"
+        content: |
+          GF_SECURITY_ADMIN_PASSWORD={{ grafana_admin_password }}
+          DISCORD_WEBHOOK_URL={{ alert_webhook }}
+          DISCORD_CRITICAL_WEBHOOK_URL={{ critical_webhook }}
+      no_log: true
+
+    - name: Write the Logstash secrets file
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/logstash/logstash.env"
+        mode: "0600"
+        content: |
+          DISCORD_WEBHOOK_URL={{ alert_webhook }}
+      no_log: true
+
+    - name: Copy the Grafana provisioning files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../monitoring/grafana/provisioning/"
+        dest: "{{ monitoring_dir }}/grafana/provisioning/"
+        mode: "0644"
+        directory_mode: "0755"
+      register: grafana_provisioning
+
+    # A multi-node cluster refuses to start below this kernel limit.
+    - name: Allow Elasticsearch its memory maps
+      ansible.posix.sysctl:
+        name: vm.max_map_count
+        value: "262144"
+        sysctl_file: /etc/sysctl.d/60-elasticsearch.conf
+        state: present
+        sysctl_set: true
+        reload: true
+
+    - name: Copy the Logstash pipeline
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../monitoring/logstash/pipeline/"
+        dest: "{{ monitoring_dir }}/logstash/pipeline/"
+        mode: "0644"
+        directory_mode: "0755"
+      register: logstash_pipeline
+
+    # Swap is an emergency cushion against OOM kills, not part of the memory budget.
+    - name: Create a 1 GB swap file
+      ansible.builtin.shell: |
+        set -e
+        fallocate -l 1G /swapfile
+        chmod 600 /swapfile
+        mkswap /swapfile
+      args:
+        creates: /swapfile
+
+    - name: Keep the swap file after a reboot
+      ansible.posix.mount:
+        path: none
+        src: /swapfile
+        fstype: swap
+        opts: sw
+        state: present
+
+    - name: Turn the swap file on
+      ansible.builtin.shell: swapon --show=NAME --noheadings | grep -qx /swapfile || { swapon /swapfile && echo enabled; }
+      register: swap_on
+      changed_when: "'enabled' in swap_on.stdout"
+
+    - name: Use swap only when RAM is nearly full
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        value: "1"
+        sysctl_file: /etc/sysctl.d/60-swappiness.conf
+        state: present
+        reload: true
+
+    - name: Copy the Grafana dashboards
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../monitoring/grafana/dashboards/"
+        dest: "{{ monitoring_dir }}/grafana/dashboards/"
+        mode: "0644"
+        directory_mode: "0755"
+
+    # Only report a change when Compose actually started a container.
+    - name: Start the stack
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: "{{ monitoring_dir }}"
+      register: compose_up
+      changed_when: "'Started' in compose_up.stderr"
+
+    # Compose does not notice edits inside mounted files, so restart explicitly.
+    - name: Restart Prometheus after a config change
+      ansible.builtin.command: docker compose restart prometheus
+      args:
+        chdir: "{{ monitoring_dir }}"
+      when: prometheus_config is changed
+
+    - name: Restart Grafana after a provisioning change
+      ansible.builtin.command: docker compose restart grafana
+      args:
+        chdir: "{{ monitoring_dir }}"
+      when: grafana_provisioning is changed
+
+    - name: Restart Logstash after a pipeline change
+      ansible.builtin.command: docker compose restart logstash
+      args:
+        chdir: "{{ monitoring_dir }}"
+      when: logstash_pipeline is changed
+
+    # The settings below are sent to the Elasticsearch API, which starts slowly.
+    - name: Wait for Elasticsearch to answer
+      ansible.builtin.uri:
+        url: "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=10s"
+      register: es_health
+      until: es_health.status == 200
+      retries: 30
+      delay: 10
+
+    # Retention: daily indices are deleted after 14 days to protect the disk.
+    - name: Create the 14-day log retention policy
+      ansible.builtin.uri:
+        url: http://localhost:9200/_ilm/policy/lab-logs-14d
+        method: PUT
+        body_format: json
+        body:
+          policy:
+            phases:
+              delete:
+                min_age: 14d
+                actions:
+                  delete: {}
+
+    - name: Apply the policy to every new log index
+      ansible.builtin.uri:
+        url: http://localhost:9200/_index_template/lab-logs
+        method: PUT
+        body_format: json
+        body:
+          index_patterns: ["lab-logs-*"]
+          priority: 200
+          template:
+            settings:
+              index.lifecycle.name: lab-logs-14d
+              number_of_shards: 1
+              number_of_replicas: 1
+
+    - name: Apply the policy to the indices that already exist
+      ansible.builtin.uri:
+        url: http://localhost:9200/lab-logs-*/_settings
+        method: PUT
+        body_format: json
+        body:
+          index.lifecycle.name: lab-logs-14d
+        # 404 means a fresh lab with no log index yet; the template covers new ones.
+        status_code: [200, 404]
+
+    # Dashboards are stored in Git and imported, so a rebuild needs no clicking.
+    - name: Wait for Kibana to be ready
+      ansible.builtin.uri:
+        url: "http://{{ lab_ip }}:5601/api/status"
+      register: kibana_status
+      until: kibana_status.status == 200
+      retries: 40
+      delay: 10
+
+    - name: Import the Kibana dashboards
+      ansible.builtin.uri:
+        url: "http://{{ lab_ip }}:5601/api/saved_objects/_import?overwrite=true"
+        method: POST
+        headers:
+          kbn-xsrf: "true"
+        body_format: form-multipart
+        body:
+          file:
+            filename: "{{ playbook_dir }}/../monitoring/kibana/dashboards.ndjson"
+            mime_type: application/ndjson
+      register: kibana_import
+      failed_when: kibana_import.status != 200 or not kibana_import.json.success

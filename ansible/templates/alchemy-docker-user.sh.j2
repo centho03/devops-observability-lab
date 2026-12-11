@@ -1,0 +1,43 @@
+#!/bin/bash
+# Docker publishes ports with its own iptables rules, which UFW does not see.
+# DOCKER-USER is checked first, so these rules apply the same "only from these
+# machines" limits to published container ports. Each rule is added only once.
+set -euo pipefail
+# Wait for Docker to create the chain after a boot.
+for _ in $(seq 1 20); do
+  if iptables -L DOCKER-USER >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+iptables -L DOCKER-USER >/dev/null
+{% if inventory_hostname in ['web1', 'web2'] %}
+if ! iptables -C DOCKER-USER -p tcp --dport 80 -j DROP 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 80 -j DROP
+fi
+if ! iptables -C DOCKER-USER -p tcp --dport 80 -s 192.168.56.10 -j ACCEPT 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 80 -s 192.168.56.10 -j ACCEPT
+fi
+{% elif inventory_hostname == 'appserver' %}
+if ! iptables -C DOCKER-USER -p tcp --dport 8080 -j DROP 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 8080 -j DROP
+fi
+for ip in 192.168.56.10 192.168.56.11 192.168.56.12 192.168.56.16; do
+  if ! iptables -C DOCKER-USER -p tcp --dport 8080 -s "$ip" -j ACCEPT 2>/dev/null; then
+    iptables -I DOCKER-USER 1 -p tcp --dport 8080 -s "$ip" -j ACCEPT
+  fi
+done
+{% elif inventory_hostname == 'cicd' %}
+if ! iptables -C DOCKER-USER -p tcp --dport 5000 -j DROP 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 5000 -j DROP
+fi
+if ! iptables -C DOCKER-USER -p tcp --dport 5000 -s 192.168.56.11 -j ACCEPT 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 5000 -s 192.168.56.11 -j ACCEPT
+fi
+if ! iptables -C DOCKER-USER -p tcp --dport 5000 -s 192.168.56.12 -j ACCEPT 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 5000 -s 192.168.56.12 -j ACCEPT
+fi
+if ! iptables -C DOCKER-USER -p tcp --dport 5000 -s 192.168.56.13 -j ACCEPT 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -p tcp --dport 5000 -s 192.168.56.13 -j ACCEPT
+fi
+{% endif %}

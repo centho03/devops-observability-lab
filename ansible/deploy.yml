@@ -1,0 +1,72 @@
+# Runs on cicd from the Jenkins Deploy stage: puts release `tag` on the app
+# machines. Installed as /opt/alchemy/deploy.yml by jenkins.yml.
+# release.json on cicd remembers the current and previous release, which is
+# what rollback.yml and ./alchemy rollback use.
+- name: Deploy the API
+  hosts: appserver
+  become: true
+  vars_files:
+    - /home/devops/.alchemy-secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    release_tag: "{{ tag }}"
+  tasks:
+    # The record lives on cicd, where this playbook runs (localhost).
+    - name: Read the recorded release
+      ansible.builtin.slurp:
+        src: /etc/alchemy/release.json
+      register: release_raw
+      delegate_to: localhost
+      failed_when: false
+    - name: Parse the recorded release
+      ansible.builtin.set_fact:
+        old_current: "{{ (release_raw.content | b64decode | from_json).current | default('') }}"
+        old_previous: "{{ (release_raw.content | b64decode | from_json).previous | default('') }}"
+      when: release_raw.content is defined
+    - name: Start from an empty record
+      ansible.builtin.set_fact:
+        old_current: ""
+        old_previous: ""
+      when: release_raw.content is not defined
+    # Redeploying the same tag must not overwrite the real previous release.
+    - name: Keep the older release when this tag is new
+      ansible.builtin.set_fact:
+        new_previous: "{{ old_current if release_tag != old_current else old_previous }}"
+    - name: Record current and previous
+      ansible.builtin.copy:
+        dest: /etc/alchemy/release.json
+        mode: "0644"
+        content: |
+          {"current": "{{ release_tag }}", "previous": "{{ new_previous }}"}
+      delegate_to: localhost
+    - name: Pull the API image
+      ansible.builtin.command: docker pull 192.168.56.15:5000/backend:{{ release_tag }}
+    # Replace the container; --restart brings it back after a reboot or crash.
+    - name: Start the API
+      ansible.builtin.shell: |
+        docker rm -f api || true
+        docker run -d --name api --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:8080:8080 \
+          -e ALCHEMY_VERSION={{ release_tag[:12] }} \
+          192.168.56.15:5000/backend:{{ release_tag }}
+
+# Web servers after the API, so the new frontend finds the new API.
+- name: Deploy the sites
+  hosts: web1,web2
+  become: true
+  vars_files:
+    - /home/devops/.alchemy-secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    release_tag: "{{ tag }}"
+  tasks:
+    - name: Pull the site image
+      ansible.builtin.command: docker pull 192.168.56.15:5000/frontend:{{ release_tag }}
+    - name: Start the site
+      ansible.builtin.shell: |
+        docker rm -f web || true
+        docker run -d --name web --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:80:80 \
+          -e WEB_SERVER_NAME={{ inventory_hostname }} \
+          -e BACKEND_HOST=192.168.56.13:8080 \
+          192.168.56.15:5000/frontend:{{ release_tag }}

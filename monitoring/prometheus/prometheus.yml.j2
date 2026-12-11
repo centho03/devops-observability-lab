@@ -1,0 +1,37 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # VM metrics from every machine. Targets are generated from the inventory.
+  - job_name: node
+    static_configs:
+{% for host in groups['lab'] %}
+      - targets: ["{{ hostvars[host].lab_ip }}:9100"]
+        labels:
+          instance: {{ host }}
+{% endfor %}
+
+  # Container metrics from the Docker hosts.
+  - job_name: cadvisor
+    static_configs:
+{% for host in cadvisor_hosts %}
+      - targets: ["{{ hostvars[host].lab_ip }}:8081"]
+        labels:
+          instance: {{ host }}
+{% endfor %}
+
+  # The backend's own metrics. /metrics is taken by the frontend's JSON.
+  - job_name: app
+    metrics_path: /prometheus
+    static_configs:
+    - targets: ["{{ hostvars['appserver'].lab_ip }}:8080"]
+      labels:
+        instance: appserver
+
+  # Cluster health, through the exporter on the Compose network.
+  - job_name: elasticsearch
+    static_configs:
+      - targets: ["es-exporter:9114"]
+        labels:
+          instance: monitor

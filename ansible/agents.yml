@@ -1,0 +1,10 @@
+- name: Install the monitoring agents
+  hosts: lab
+  become: true
+  vars_files:
+    # The pipeline passes secrets_file; on the laptop the default is used.
+    - "{{ secrets_file | default('../secrets.yml') }}"
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  roles:
+    - agents

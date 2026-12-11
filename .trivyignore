@@ -1,0 +1,2 @@
+# Accepted CRITICAL findings (each must be documented in security-notes.md).
+# None right now: the Node 24 and nginx images scan clean.

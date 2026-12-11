@@ -1,0 +1,97 @@
+# Monitoring agents for every VM: node_exporter (metrics), cAdvisor (container
+# metrics, Docker hosts only) and Filebeat (logs).
+- name: Install stress-ng for the alert tests
+  ansible.builtin.apt:
+    name: stress-ng
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install node_exporter
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Run node_exporter now and after every reboot
+  ansible.builtin.service:
+    name: prometheus-node-exporter
+    state: started
+    enabled: true
+
+# cAdvisor needs wide read access to the host to measure containers, hence
+# --privileged. Host networking lets UFW restrict its port.
+- name: Set up cAdvisor on the Docker hosts
+  when: inventory_hostname in cadvisor_hosts
+  block:
+    - name: See which cAdvisor is running
+      ansible.builtin.command: docker inspect -f '{% raw %}{{.Config.Image}} {{.State.Running}}{% endraw %}' cadvisor
+      register: cadvisor_state
+      changed_when: false
+      failed_when: false
+
+    - name: Start cAdvisor
+      ansible.builtin.shell: |
+        docker rm -f cadvisor || true
+        docker run -d --name cadvisor --restart unless-stopped \
+          --network host --memory 200m \
+          --privileged --device /dev/kmsg \
+          -v /:/rootfs:ro \
+          -v /var/run:/var/run:ro \
+          -v /run/containerd:/run/containerd:ro \
+          -v /sys:/sys:ro \
+          -v /var/lib/docker:/var/lib/docker:ro \
+          -v /dev/disk:/dev/disk:ro \
+          {{ cadvisor_image }} \
+          --port=8081 --docker_only=true --housekeeping_interval=15s
+      when: cadvisor_state.stdout != cadvisor_image ~ ' true'
+      register: cadvisor_start
+      until: cadvisor_start is succeeded
+      retries: 3
+      delay: 15
+
+# A pinned version keeps agents compatible with the Elastic stack.
+- name: Install Filebeat
+  ansible.builtin.apt:
+    deb: "https://artifacts.elastic.co/downloads/beats/filebeat/filebeat-{{ filebeat_version }}-amd64.deb"
+  register: filebeat_install
+  until: filebeat_install is succeeded
+  retries: 5
+  delay: 20
+
+# validate rejects a broken config before it replaces the working one.
+# The file must be root-owned or Filebeat refuses to start.
+- name: Configure Filebeat
+  ansible.builtin.template:
+    src: filebeat.yml.j2
+    dest: /etc/filebeat/filebeat.yml
+    owner: root
+    group: root
+    mode: "0600"
+    validate: filebeat test config -c %s
+  register: filebeat_config
+
+- name: Make the Filebeat override folder
+  ansible.builtin.file:
+    path: /etc/systemd/system/filebeat.service.d
+    state: directory
+    mode: "0755"
+
+# Keeps the agent from starving the small VMs.
+- name: Cap Filebeat's memory
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/filebeat.service.d/memory.conf
+    mode: "0644"
+    content: |
+      [Service]
+      MemoryMax=200M
+  register: filebeat_limit
+
+- name: Run Filebeat now and after every reboot
+  ansible.builtin.systemd_service:
+    name: filebeat
+    enabled: true
+    daemon_reload: "{{ filebeat_limit is changed }}"
+    state: "{{ 'restarted' if (filebeat_config is changed or filebeat_limit is changed) else 'started' }}"

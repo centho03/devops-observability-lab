@@ -1,0 +1,13 @@
+server {
+    listen 80;
+
+    location = /metrics {
+        proxy_pass http://${BACKEND_HOST}/metrics;
+        proxy_set_header X-Responding-Web-Server ${WEB_SERVER_NAME};
+    }
+
+    location / {
+        root /usr/share/nginx/html;
+        try_files $uri $uri/ /index.html;
+    }
+}

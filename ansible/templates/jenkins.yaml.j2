@@ -1,0 +1,53 @@
+jenkins:
+  systemMessage: DevOps Observability Lab
+  numExecutors: 2
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: admin
+          password: ${JENKINS_ADMIN_PASSWORD}
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+  remotingSecurity:
+    enabled: true
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - basicSSHUserPrivateKey:
+              scope: GLOBAL
+              id: lab-devops
+              username: devops
+              description: devops over SSH
+              privateKeySource:
+                directEntry:
+                  privateKey: |
+{{ lookup('file', playbook_dir + '/../keys/devops_lab') | indent(20, true) }}
+jobs:
+  - script: |
+      pipelineJob('alchemy') {
+        quietPeriod(0)
+        authenticationToken('{{ jenkins_build_token }}')
+        parameters {
+          stringParam('SHA', '', 'Commit to build. Empty uses main.')
+        }
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote {
+                  url('ssh://devops@127.0.0.1/srv/git/alchemy.git')
+                  credentials('lab-devops')
+                }
+                branch('main')
+              }
+            }
+            scriptPath('Jenkinsfile')
+          }
+        }
+        triggers {
+          scm('* * * * *')
+        }
+      }

@@ -1,0 +1,120 @@
+name: monitoring
+
+services:
+  # Metrics: pulls from every target and keeps 15 days.
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "192.168.56.16:9090:9090"
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    mem_limit: 400m
+
+  # Dashboards and alerting, configured from files in this repository.
+  grafana:
+    image: grafana/grafana:12.1.0
+    restart: unless-stopped
+    env_file:
+      - ./grafana/grafana.env
+    ports:
+      - "192.168.56.16:3000:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 256m
+
+  # Two Elasticsearch nodes. es01 manages the cluster and stores data.
+  # Port 9200 is local only because security is disabled in this lab.
+  es01:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.26
+    restart: unless-stopped
+    environment:
+      - node.name=es01
+      - cluster.name=alchemy
+      - node.roles=master,data,ingest
+      - discovery.seed_hosts=es02
+      - cluster.initial_master_nodes=es01
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms384m -Xmx384m
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - es01-data:/usr/share/elasticsearch/data
+    mem_limit: 1000m
+    # Same as mem_limit: Elasticsearch must not swap.
+    memswap_limit: 1000m
+
+  # Data-only node: stopping it turns the cluster yellow without an outage.
+  es02:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.26
+    restart: unless-stopped
+    environment:
+      - node.name=es02
+      - cluster.name=alchemy
+      - node.roles=data
+      - discovery.seed_hosts=es01
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms384m -Xmx384m
+    volumes:
+      - es02-data:/usr/share/elasticsearch/data
+    mem_limit: 1000m
+    # Same as mem_limit: Elasticsearch must not swap.
+    memswap_limit: 1000m
+
+  # Search and dashboards for the logs.
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.19.26
+    restart: unless-stopped
+    environment:
+      - ELASTICSEARCH_HOSTS=http://es01:9200
+      - NODE_OPTIONS=--max-old-space-size=512
+      - TELEMETRY_OPTIN=false
+    ports:
+      - "192.168.56.16:5601:5601"
+    mem_limit: 800m
+
+  # Receives logs from Filebeat, parses them and raises pattern alerts.
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.19.26
+    restart: unless-stopped
+    environment:
+      - LS_JAVA_OPTS=-Xms384m -Xmx384m
+      - XPACK_MONITORING_ENABLED=false
+    env_file:
+      - ./logstash/logstash.env
+    ports:
+      - "192.168.56.16:5044:5044"
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    mem_limit: 900m
+
+  # Translates Elasticsearch health into Prometheus metrics. No published port.
+  es-exporter:
+    image: quay.io/prometheuscommunity/elasticsearch-exporter:v1.11.0
+    restart: unless-stopped
+    command:
+      - --es.uri=http://es01:9200
+    mem_limit: 64m
+
+volumes:
+  prometheus-data:
+  grafana-data:
+  es01-data:
+  es02-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

@@ -1,0 +1,37 @@
+# Managed by Ansible. Ships system and container logs to Logstash.
+name: "{{ inventory_hostname }}"
+
+filebeat.inputs:
+  - type: filestream
+    id: system-logs
+    paths:
+      - /var/log/syslog
+      - /var/log/kern.log
+      - /var/log/auth.log
+{% if inventory_hostname in cadvisor_hosts %}
+
+  - type: filestream
+    id: docker-logs
+    paths:
+      - /var/lib/docker/containers/*/*.log
+    parsers:
+      - container: ~
+{% endif %}
+{% if nginx_log_paths %}
+
+  - type: filestream
+    id: nginx-logs
+    paths:
+{% for path in nginx_log_paths %}
+      - {{ path }}
+{% endfor %}
+{% endif %}
+
+processors:
+  - add_host_metadata: ~
+{% if inventory_hostname in cadvisor_hosts %}
+  - add_docker_metadata: ~
+{% endif %}
+
+output.logstash:
+  hosts: ["{{ hostvars['monitor'].lab_ip }}:5044"]

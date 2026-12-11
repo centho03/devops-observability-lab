@@ -1,0 +1,388 @@
+# cicd: Jenkins (configured from code, no setup wizard), the lab Git
+# repository with its push hook, and the Ansible copy used for deploys.
+- name: Install Jenkins and the CI/CD toolchain on cicd
+  hosts: cicd
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Install Jenkins prerequisites
+      ansible.builtin.apt:
+        name:
+          - fontconfig
+          - openjdk-21-jre
+          - git
+          - python3-venv
+          - python3-pip
+          - curl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the apt keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download the Jenkins signing key
+      ansible.builtin.get_url:
+        url: https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+        dest: /etc/apt/keyrings/jenkins-keyring.asc
+        mode: "0644"
+
+    - name: Add the Jenkins apt repository
+      ansible.builtin.apt_repository:
+        repo: deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/
+        filename: jenkins
+        mode: "0644"
+        state: present
+        update_cache: true
+
+    # A pinned version keeps the plugins below compatible.
+    - name: Keep the general upgrade on the pinned Jenkins
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/jenkins
+        mode: "0644"
+        content: |
+          Package: jenkins
+          Pin: version 2.580.2
+          Pin-Priority: 1001
+
+    - name: Install Jenkins
+      ansible.builtin.apt:
+        name: jenkins=2.580.2
+        state: present
+        allow_downgrade: true
+
+    - name: Keep Jenkins on the pinned version
+      ansible.builtin.dpkg_selections:
+        name: jenkins
+        selection: hold
+
+    # Jenkins and devops both use the lab key: Jenkins to fetch from Git and
+    # reach devops, devops to run Ansible on the other VMs.
+    - name: Create the Jenkins SSH directory
+      ansible.builtin.file:
+        path: /var/lib/jenkins/.ssh
+        state: directory
+        owner: jenkins
+        group: jenkins
+        mode: "0700"
+
+    - name: Install the lab key for Jenkins
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../keys/devops_lab"
+        dest: /var/lib/jenkins/.ssh/lab
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+
+    - name: Create the devops SSH directory
+      ansible.builtin.file:
+        path: /home/devops/.ssh
+        state: directory
+        owner: devops
+        group: devops
+        mode: "0700"
+
+    - name: Install the lab key for devops
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../keys/devops_lab"
+        dest: /home/devops/.ssh/lab
+        owner: devops
+        group: devops
+        mode: "0600"
+
+    - name: Allow devops to log in with the lab key
+      ansible.posix.authorized_key:
+        user: devops
+        key: "{{ lookup('file', playbook_dir + '/../keys/devops_lab.pub') }}"
+        state: present
+
+    - name: Preload Jenkins known_hosts for local Git
+      ansible.builtin.shell: |
+        set -eu
+        touch /var/lib/jenkins/.ssh/known_hosts
+        if ! grep -qF '127.0.0.1' /var/lib/jenkins/.ssh/known_hosts; then
+          ssh-keyscan 127.0.0.1 >> /var/lib/jenkins/.ssh/known_hosts
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Let Jenkins read its known_hosts file
+      ansible.builtin.file:
+        path: /var/lib/jenkins/.ssh/known_hosts
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+
+    - name: Preload devops known_hosts for local Git
+      ansible.builtin.shell: |
+        set -eu
+        touch /home/devops/.ssh/known_hosts
+        if ! grep -qF '127.0.0.1' /home/devops/.ssh/known_hosts; then
+          ssh-keyscan 127.0.0.1 >> /home/devops/.ssh/known_hosts
+        fi
+      become_user: devops
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Preload devops known_hosts for deploy SSH
+      ansible.builtin.shell: |
+        set -eu
+        touch /home/devops/.ssh/known_hosts
+        for ip in 192.168.56.11 192.168.56.12 192.168.56.13; do
+          if ! grep -qF "$ip" /home/devops/.ssh/known_hosts; then
+            ssh-keyscan "$ip" >> /home/devops/.ssh/known_hosts
+          fi
+        done
+      become_user: devops
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    # The docker group equals root on cicd. Accepted so the pipeline can build
+    # images; devops on the other VMs is kept out of it (see app.yml).
+    - name: Let Jenkins run Docker
+      ansible.builtin.user:
+        name: jenkins
+        groups: docker
+        append: true
+
+    # Deploys run from this copy of Ansible on cicd, not from the laptop.
+    - name: Create the Ansible virtualenv
+      ansible.builtin.command: python3 -m venv /opt/alchemy-venv
+      args:
+        creates: /opt/alchemy-venv/bin/python
+
+    - name: Install Ansible into the virtualenv
+      ansible.builtin.pip:
+        name: ansible-core==2.16.14
+        virtualenv: /opt/alchemy-venv
+
+    - name: Install Ansible collections for deploy
+      ansible.builtin.command:
+        argv:
+          - /opt/alchemy-venv/bin/ansible-galaxy
+          - collection
+          - install
+          - community.general:13.5.0
+          - ansible.posix:2.2.2
+      environment:
+        ANSIBLE_COLLECTIONS_PATH: /opt/alchemy-venv/collections
+      args:
+        creates: /opt/alchemy-venv/collections/ansible_collections/community/general
+
+    - name: Let devops run the deploy virtualenv
+      ansible.builtin.file:
+        path: /opt/alchemy-venv
+        owner: devops
+        group: devops
+        recurse: true
+
+    - name: Create the deploy tooling directory
+      ansible.builtin.file:
+        path: /opt/alchemy
+        state: directory
+        mode: "0755"
+
+    - name: Install deploy.yml on cicd
+      ansible.builtin.copy:
+        src: deploy.yml
+        dest: /opt/alchemy/deploy.yml
+        mode: "0644"
+
+    - name: Install deploy inventory on cicd
+      ansible.builtin.copy:
+        src: deploy-inventory.ini
+        dest: /opt/alchemy/inventory.ini
+        mode: "0644"
+
+    - name: Install deploy ansible.cfg on cicd
+      ansible.builtin.copy:
+        src: deploy-ansible.cfg
+        dest: /opt/alchemy/ansible.cfg
+        mode: "0644"
+
+    # Readable by devops only; deploy.yml needs the sudo password.
+    - name: Copy lab secrets for deploy playbooks
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../secrets.yml"
+        dest: /home/devops/.alchemy-secrets.yml
+        owner: devops
+        group: devops
+        mode: "0600"
+
+    - name: Store Jenkins admin password for the service
+      ansible.builtin.copy:
+        dest: /etc/alchemy/jenkins.env
+        mode: "0600"
+        content: |
+          JENKINS_ADMIN_PASSWORD={{ jenkins_admin_password }}
+
+    - name: Store the Jenkins build token for Git hooks
+      ansible.builtin.copy:
+        dest: /home/devops/.jenkins-token
+        owner: devops
+        group: devops
+        mode: "0600"
+        content: "{{ jenkins_build_token }}"
+
+    # The 'lab' remote. Its post-receive hook starts a build for every push to main.
+    - name: Create the Git storage directory
+      ansible.builtin.file:
+        path: /srv/git
+        state: directory
+        owner: devops
+        group: devops
+        mode: "0755"
+
+    - name: Create the bare lab repository
+      ansible.builtin.command: git init --bare -b main /srv/git/alchemy.git
+      become_user: devops
+      args:
+        creates: /srv/git/alchemy.git/HEAD
+
+    - name: Install the post-receive hook
+      ansible.builtin.template:
+        src: post-receive.j2
+        dest: /srv/git/alchemy.git/hooks/post-receive
+        owner: devops
+        group: devops
+        mode: "0755"
+
+    - name: See if the lab repo has a commit
+      ansible.builtin.command: git --git-dir /srv/git/alchemy.git rev-parse HEAD
+      become_user: devops
+      register: lab_head
+      changed_when: false
+      failed_when: false
+
+    # A new lab repository gets the laptop's current commit once.
+    - name: Push main into the empty lab repo
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+      ansible.builtin.command: git push lab HEAD:main
+      environment:
+        GIT_SSH_COMMAND: "ssh -i '{{ playbook_dir }}/../keys/devops_lab' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+      args:
+        chdir: "{{ playbook_dir }}/.."
+      when: lab_head.rc != 0
+
+    - name: Create the Jenkins systemd override directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/jenkins.service.d
+        state: directory
+        mode: "0755"
+
+    # Listen on localhost only (reach it with ./alchemy jenkins), skip the
+    # setup wizard, and load jenkins.yaml (Configuration as Code).
+    - name: Configure Jenkins for Configuration as Code
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jenkins.service.d/override.conf
+        mode: "0644"
+        content: |
+          [Service]
+          UnsetEnvironment=JAVA_OPTS
+          UnsetEnvironment=JENKINS_LISTEN_ADDRESS
+          Environment=JENKINS_LISTEN_ADDRESS=127.0.0.1
+          Environment="JAVA_OPTS=-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false"
+          Environment=JENKINS_OPTS=--httpListenAddress=127.0.0.1
+          Environment=CASC_JENKINS_CONFIG=/var/lib/jenkins/jenkins.yaml
+          EnvironmentFile=/etc/alchemy/jenkins.env
+      register: jenkins_override
+
+    - name: Reload systemd after Jenkins override changes
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: jenkins_override.changed
+
+    - name: Restart Jenkins after systemd override changes
+      ansible.builtin.systemd:
+        name: jenkins
+        state: restarted
+      when: jenkins_override.changed
+
+    - name: Install the Jenkins plugin manager
+      ansible.builtin.get_url:
+        url: https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/2.13.2/jenkins-plugin-manager-2.13.2.jar
+        dest: /opt/jenkins-plugin-manager.jar
+        mode: "0644"
+
+    - name: Install jenkins-plugin-cli
+      ansible.builtin.copy:
+        dest: /usr/local/bin/jenkins-plugin-cli
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          exec java -jar /opt/jenkins-plugin-manager.jar "$@"
+
+    # Plugins are installed once, while Jenkins is stopped.
+    - name: See whether Configuration as Code is already installed
+      ansible.builtin.stat:
+        path: /var/lib/jenkins/plugins/configuration-as-code.jpi
+      register: casc_plugin
+
+    - name: Stop Jenkins before installing plugins
+      ansible.builtin.service:
+        name: jenkins
+        state: stopped
+      when: not casc_plugin.stat.exists
+
+    - name: Copy the Jenkins plugin list
+      ansible.builtin.copy:
+        src: plugins.txt
+        dest: /tmp/jenkins-plugins.txt
+        mode: "0644"
+      when: not casc_plugin.stat.exists
+
+    - name: Install Jenkins plugins
+      ansible.builtin.command:
+        argv:
+          - jenkins-plugin-cli
+          - -d
+          - /var/lib/jenkins/plugins
+          - --plugin-file
+          - /tmp/jenkins-plugins.txt
+      become_user: jenkins
+      environment:
+        JENKINS_HOME: /var/lib/jenkins
+      when: not casc_plugin.stat.exists
+      changed_when: true
+
+    # Users, credentials and the pipeline job. no_log hides the secrets in it.
+    - name: Render Jenkins Configuration as Code
+      ansible.builtin.template:
+        src: jenkins.yaml.j2
+        dest: /var/lib/jenkins/jenkins.yaml
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+      no_log: true
+      register: jenkins_casc
+
+    - name: Fix ownership of the Jenkins plugins
+      ansible.builtin.file:
+        path: /var/lib/jenkins/plugins
+        owner: jenkins
+        group: jenkins
+        recurse: true
+
+    - name: Restart Jenkins when its configuration changed
+      ansible.builtin.service:
+        name: jenkins
+        state: restarted
+      when: jenkins_casc.changed
+
+    - name: Start Jenkins
+      ansible.builtin.service:
+        name: jenkins
+        state: started
+        enabled: true

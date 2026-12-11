@@ -1,0 +1,436 @@
+# Application platform: Docker, firewall rules, load balancer, image registry,
+# the first release and the site containers. Imported by site.yml.
+- name: Install Docker on the machines that run containers
+  hosts: web1,web2,appserver,cicd,monitor
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Install Docker
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    # The lab registry has no TLS, so Docker must be told to accept it.
+    - name: Trust the lab registry over HTTP
+      ansible.builtin.copy:
+        src: daemon.json
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+      register: daemon_json
+
+    - name: Start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Restart Docker after the registry exception changes
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+      when: daemon_json.changed
+
+    # Membership of the docker group is as powerful as root, without a password.
+    - name: Confirm devops is not a Docker administrator
+      ansible.builtin.command: id devops
+      register: devops_id
+      changed_when: false
+
+    - name: Keep Docker behind sudo
+      ansible.builtin.assert:
+        that: "'(docker)' not in devops_id.stdout"
+        fail_msg: devops is in the docker group
+
+# Docker publishes ports with its own iptables rules, which bypass UFW.
+# These rules apply the same restrictions in the DOCKER-USER chain.
+- name: Lock Docker's side door
+  hosts: web1,web2,appserver,cicd,monitor
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Install the side-door script
+      ansible.builtin.template:
+        src: alchemy-docker-user.sh.j2
+        dest: /usr/local/sbin/alchemy-docker-user
+        mode: "0755"
+      register: side_door_script
+
+    - name: Install the side-door service
+      ansible.builtin.copy:
+        src: alchemy-docker-user.service
+        dest: /etc/systemd/system/alchemy-docker-user.service
+        mode: "0644"
+
+    - name: Start the side-door service
+      ansible.builtin.systemd:
+        name: alchemy-docker-user.service
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if side_door_script is changed else 'started' }}"
+
+# Least privilege: each port is opened only to the machines that need it.
+- name: Limit who may open the app ports
+  hosts: lab
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Open the site on the load balancer
+      community.general.ufw:
+        rule: allow
+        port: "80"
+        proto: tcp
+      when: inventory_hostname == 'loadbalancer'
+
+    - name: Let only the load balancer reach a web server
+      community.general.ufw:
+        rule: allow
+        from_ip: 192.168.56.10
+        port: "80"
+        proto: tcp
+      when: inventory_hostname in ['web1', 'web2']
+
+    # The web servers forward API requests, and monitor scrapes the app metrics
+    # on /prometheus. The load balancer is also allowed.
+    - name: Let only the web servers, load balancer and monitor reach the API
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item }}"
+        port: "8080"
+        proto: tcp
+      loop:
+        - 192.168.56.11
+        - 192.168.56.12
+        - 192.168.56.10
+        - 192.168.56.16
+      when: inventory_hostname == 'appserver'
+
+    - name: Let only the app machines reach the registry
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item }}"
+        port: "5000"
+        proto: tcp
+      loop:
+        - 192.168.56.11
+        - 192.168.56.12
+        - 192.168.56.13
+      when: inventory_hostname == 'cicd'
+
+    # Metrics describe the machine, so only the monitoring VM may read them.
+    - name: Let only monitor scrape node_exporter
+      community.general.ufw:
+        rule: allow
+        from_ip: 192.168.56.16
+        port: "9100"
+        proto: tcp
+
+    - name: Let only monitor scrape cAdvisor
+      community.general.ufw:
+        rule: allow
+        from_ip: 192.168.56.16
+        port: "8081"
+        proto: tcp
+      when: inventory_hostname in ['web1', 'web2', 'appserver', 'cicd', 'monitor']
+
+    # Every VM ships logs, so the whole lab network is allowed.
+    - name: Let the lab send logs to Logstash
+      community.general.ufw:
+        rule: allow
+        from_ip: 192.168.56.0/24
+        port: "5044"
+        proto: tcp
+      when: inventory_hostname == 'monitor'
+
+    - name: Let the lab open Prometheus, Grafana, and Kibana
+      community.general.ufw:
+        rule: allow
+        from_ip: 192.168.56.0/24
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "9090"
+        - "3000"
+        - "5601"
+      when: inventory_hostname == 'monitor'
+
+- name: Serve the site through nginx
+  hosts: loadbalancer
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install the round-robin site
+      ansible.builtin.copy:
+        src: loadbalancer.conf
+        dest: /etc/nginx/sites-available/loadbalancer
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Enable the round-robin site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/loadbalancer
+        dest: /etc/nginx/sites-enabled/loadbalancer
+        state: link
+      notify: Reload nginx
+
+    - name: Remove the default site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload nginx
+
+    - name: Check nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+
+# Images are built once on cicd and pulled by the app machines.
+- name: Start the private registry
+  hosts: cicd
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: See if the registry container is already running
+      ansible.builtin.command: docker inspect -f '{% raw %}{{.State.Running}}{% endraw %}' registry
+      register: registry_state
+      changed_when: false
+      failed_when: false
+
+    - name: Start the registry
+      ansible.builtin.command: >-
+        docker run -d --name registry --restart unless-stopped
+        -p 127.0.0.1:5000:5000
+        -p 192.168.56.15:5000:5000
+        registry:2
+      when: registry_state.stdout != 'true'
+
+# A new lab has no pipeline history, so build the current commit once.
+# Later releases come from Jenkins.
+- name: Seed the first release
+  hosts: cicd
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    release_sha: "{{ lookup('pipe', 'git rev-parse HEAD') }}"
+  tasks:
+    - name: Make the release directory
+      ansible.builtin.file:
+        path: /etc/alchemy
+        state: directory
+        mode: "0755"
+
+    - name: Read the recorded release
+      ansible.builtin.slurp:
+        src: /etc/alchemy/release.json
+      register: release_raw
+      failed_when: false
+
+    - name: Remember the recorded SHA
+      ansible.builtin.set_fact:
+        release_current: "{{ (release_raw.content | b64decode | from_json).current | default('') }}"
+      when: release_raw.content is defined
+
+    - name: Remember that nothing is recorded yet
+      ansible.builtin.set_fact:
+        release_current: ""
+      when: release_raw.content is not defined
+
+    - name: Ask the registry for frontend tags
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5000/v2/frontend/tags/list
+        return_content: true
+        status_code: [200, 404]
+      register: frontend_tags
+
+    - name: Build only when this SHA is not already on the shelf
+      ansible.builtin.set_fact:
+        seed_needed: "{{ release_current | length == 0 or release_current not in (frontend_tags.json.tags | default([])) }}"
+
+    - name: Make the build directory
+      ansible.builtin.file:
+        path: /var/lib/alchemy/src
+        state: directory
+        mode: "0755"
+      when: seed_needed
+
+    - name: Copy the frontend build files
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: /var/lib/alchemy/src/frontend/
+        mode: preserve
+      loop:
+        - "{{ playbook_dir }}/../frontend/Dockerfile"
+        - "{{ playbook_dir }}/../frontend/.dockerignore"
+        - "{{ playbook_dir }}/../frontend/package.json"
+        - "{{ playbook_dir }}/../frontend/package-lock.json"
+        - "{{ playbook_dir }}/../frontend/nginx.conf.template"
+        - "{{ playbook_dir }}/../frontend/index.html"
+        - "{{ playbook_dir }}/../frontend/vite.config.ts"
+        - "{{ playbook_dir }}/../frontend/tsconfig.json"
+        - "{{ playbook_dir }}/../frontend/tsconfig.app.json"
+        - "{{ playbook_dir }}/../frontend/tsconfig.node.json"
+        - "{{ playbook_dir }}/../frontend/eslint.config.js"
+      when: seed_needed
+
+    - name: Copy the frontend source tree
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../frontend/src/"
+        dest: /var/lib/alchemy/src/frontend/src/
+        mode: preserve
+      when: seed_needed
+
+    - name: Copy the frontend public files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../frontend/public/"
+        dest: /var/lib/alchemy/src/frontend/public/
+        mode: preserve
+      when: seed_needed
+
+    - name: Copy the backend source
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: /var/lib/alchemy/src/backend/
+        mode: preserve
+      loop:
+        - "{{ playbook_dir }}/../backend/Dockerfile"
+        - "{{ playbook_dir }}/../backend/.dockerignore"
+        - "{{ playbook_dir }}/../backend/requirements.txt"
+        - "{{ playbook_dir }}/../backend/requirements-dev.txt"
+        - "{{ playbook_dir }}/../backend/pytest.ini"
+      when: seed_needed
+
+    - name: Copy the backend application
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../backend/app/"
+        dest: /var/lib/alchemy/src/backend/app/
+        mode: preserve
+      when: seed_needed
+
+    - name: Copy the backend tests
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../backend/tests/"
+        dest: /var/lib/alchemy/src/backend/tests/
+        mode: preserve
+      when: seed_needed
+
+    - name: Build the frontend image
+      ansible.builtin.command: docker build -t 192.168.56.15:5000/frontend:{{ release_sha }} /var/lib/alchemy/src/frontend
+      when: seed_needed
+
+    - name: Build the backend image
+      ansible.builtin.command: docker build -t 192.168.56.15:5000/backend:{{ release_sha }} /var/lib/alchemy/src/backend
+      when: seed_needed
+
+    - name: Push the frontend image
+      ansible.builtin.command: docker push 192.168.56.15:5000/frontend:{{ release_sha }}
+      when: seed_needed
+
+    - name: Push the backend image
+      ansible.builtin.command: docker push 192.168.56.15:5000/backend:{{ release_sha }}
+      when: seed_needed
+
+    - name: Record the release
+      ansible.builtin.copy:
+        dest: /etc/alchemy/release.json
+        mode: "0644"
+        content: |
+          {"current": "{{ release_sha }}", "previous": ""}
+      when: seed_needed
+
+# Every app machine runs the release recorded on cicd. A container is only
+# replaced when its image differs, so a second run changes nothing.
+- name: Run the site containers
+  hosts: web1,web2,appserver
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Read the release from cicd
+      ansible.builtin.slurp:
+        src: /etc/alchemy/release.json
+      register: release_raw
+      delegate_to: cicd
+      run_once: true
+
+    - name: Use that SHA on every app machine
+      ansible.builtin.set_fact:
+        release_tag: "{{ (hostvars[ansible_play_hosts[0]].release_raw.content | b64decode | from_json).current }}"
+
+    - name: See if the needed image is already here
+      ansible.builtin.command: docker image inspect 192.168.56.15:5000/{{ 'frontend' if inventory_hostname != 'appserver' else 'backend' }}:{{ release_tag }}
+      register: local_image
+      changed_when: false
+      failed_when: false
+
+    - name: Pull the image
+      ansible.builtin.command: docker pull 192.168.56.15:5000/{{ 'frontend' if inventory_hostname != 'appserver' else 'backend' }}:{{ release_tag }}
+      when: local_image.rc != 0
+
+    - name: See which frontend image is running
+      ansible.builtin.command: docker inspect -f '{% raw %}{{.Config.Image}}{% endraw %}' web
+      register: running_web
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname != 'appserver'
+
+    - name: Start the frontend
+      ansible.builtin.shell: |
+        docker rm -f web || true
+        docker run -d --name web --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:80:80 \
+          -e WEB_SERVER_NAME={{ inventory_hostname }} \
+          -e BACKEND_HOST=192.168.56.13:8080 \
+          192.168.56.15:5000/frontend:{{ release_tag }}
+      when:
+        - inventory_hostname != 'appserver'
+        - running_web.stdout | default('') != '192.168.56.15:5000/frontend:' ~ release_tag
+
+    - name: See which API image is running
+      ansible.builtin.command: docker inspect -f '{% raw %}{{.Config.Image}}{% endraw %}' api
+      register: running_api
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname == 'appserver'
+
+    - name: Start the API
+      ansible.builtin.shell: |
+        docker rm -f api || true
+        docker run -d --name api --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:8080:8080 \
+          -e ALCHEMY_VERSION={{ release_tag[:12] }} \
+          192.168.56.15:5000/backend:{{ release_tag }}
+      when:
+        - inventory_hostname == 'appserver'
+        - running_api.stdout | default('') != '192.168.56.15:5000/backend:' ~ release_tag

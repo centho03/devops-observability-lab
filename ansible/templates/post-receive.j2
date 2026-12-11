@@ -1,0 +1,15 @@
+#!/bin/bash
+# Git hook on cicd: a push to main asks Jenkins to build exactly that commit.
+# Exits 0 even if Jenkins is down, so the push itself still succeeds.
+token=$(cat /home/devops/.jenkins-token)
+while read -r oldrev newrev refname; do
+  if [ "$refname" = "refs/heads/main" ]; then
+    curl -fsS --get \
+      --url "http://127.0.0.1:8080/buildByToken/buildWithParameters" \
+      --data-urlencode "job=alchemy" \
+      --data-urlencode "token=${token}" \
+      --data-urlencode "SHA=${newrev}" \
+      || echo "Jenkins did not accept the build" >&2
+  fi
+done
+exit 0

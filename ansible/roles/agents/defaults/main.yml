@@ -1,0 +1,5 @@
+cadvisor_image: ghcr.io/google/cadvisor:v0.61.1
+cadvisor_hosts: "{{ groups['docker_hosts'] }}"
+# Overridden in group_vars/loadbalancers.yml
+nginx_log_paths: []
+filebeat_version: 8.19.26

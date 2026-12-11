@@ -1,0 +1,187 @@
+# Tools the pipeline needs on cicd: local mail for build notifications,
+# Trivy and k6 from their apt repositories, and Python scanners in a virtualenv.
+# Versions are pinned so builds behave the same over time.
+- name: Install mail, scanners, and k6 on cicd
+  hosts: cicd
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    # Answer the Postfix installer's questions in advance: deliver on cicd only.
+    - name: Choose local mail delivery
+      ansible.builtin.debconf:
+        name: postfix
+        question: postfix/main_mailer_type
+        value: "Local only"
+        vtype: select
+
+    - name: Set the mail name
+      ansible.builtin.debconf:
+        name: postfix
+        question: postfix/mailname
+        value: cicd
+        vtype: string
+
+    - name: Install mail
+      ansible.builtin.apt:
+        name:
+          - postfix
+          - bsd-mailx
+        state: present
+        update_cache: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: Install scanner packages
+      ansible.builtin.apt:
+        name:
+          - wget
+          - gpg
+          - ca-certificates
+          - gnupg
+          - dirmngr
+          - git
+          - python3-venv
+          - python3-pip
+        state: present
+
+    - name: Ensure root GnuPG home exists for the k6 keyserver
+      ansible.builtin.command: gpg -k
+      args:
+        creates: /root/.gnupg/pubring.kbx
+
+    # The next three tasks repair leftovers of an interrupted earlier run, so
+    # adding the repositories below cannot fail.
+    - name: Remove a stale Trivy list that still points at generic main
+      ansible.builtin.shell: |
+        set -eu
+        f=/etc/apt/sources.list.d/trivy.list
+        if test -f "$f" && grep -q 'generic main' "$f"; then
+          rm -f "$f"
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Remove a broken Trivy keyring apt cannot read
+      ansible.builtin.shell: |
+        set -eu
+        f=/usr/share/keyrings/trivy.gpg
+        if test -f "$f" && ! sudo -u _apt test -r "$f"; then
+          rm -f "$f"
+          echo removed
+        fi
+      args:
+        executable: /bin/bash
+      register: trivy_keyring_fixup
+      changed_when: "'removed' in trivy_keyring_fixup.stdout"
+
+    - name: Remove an empty k6 keyring from a failed key import
+      ansible.builtin.shell: |
+        set -eu
+        f=/usr/share/keyrings/k6-archive-keyring.gpg
+        if test -f "$f" && test "$(stat -c%s "$f")" -lt 200; then
+          rm -f "$f"
+          echo removed
+        fi
+      args:
+        executable: /bin/bash
+      register: k6_keyring_fixup
+      changed_when: "'removed' in k6_keyring_fixup.stdout"
+
+    # Each repository is trusted only for packages signed with its own key.
+    - name: Add the Trivy key
+      ansible.builtin.shell: |
+        set -eu
+        wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | gpg --dearmor | tee /usr/share/keyrings/trivy.gpg > /dev/null
+        chmod 644 /usr/share/keyrings/trivy.gpg
+      args:
+        creates: /usr/share/keyrings/trivy.gpg
+
+    - name: Add the Trivy repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb jammy main"
+        filename: trivy
+        mode: "0644"
+        state: present
+
+    - name: Add the k6 key
+      ansible.builtin.shell: |
+        set -eu
+        gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+        chmod go+r /usr/share/keyrings/k6-archive-keyring.gpg
+      args:
+        creates: /usr/share/keyrings/k6-archive-keyring.gpg
+
+    - name: Add the k6 repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main"
+        filename: k6
+        mode: "0644"
+        state: present
+
+    - name: Install Trivy and k6
+      ansible.builtin.apt:
+        name:
+          - trivy=0.71.2
+          - k6=2.4.0
+        state: present
+        update_cache: true
+
+    - name: Remove Trivy installed outside apt so the pinned package is used
+      ansible.builtin.file:
+        path: /usr/local/bin/trivy
+        state: absent
+
+    # Ruff, pytest and Bandit, plus the app's libraries so pytest can import it.
+    - name: Create the scanner virtualenv
+      ansible.builtin.command: python3 -m venv /opt/alchemy-tools
+      args:
+        creates: /opt/alchemy-tools/bin/python
+
+    - name: Ensure deploy tooling directory exists on cicd
+      ansible.builtin.file:
+        path: /opt/alchemy
+        state: directory
+        mode: "0755"
+
+    - name: Copy pinned dev requirements onto cicd
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../backend/requirements-dev.txt"
+        dest: /opt/alchemy/requirements-dev.txt
+        mode: "0644"
+
+    - name: Install the Python scanners
+      ansible.builtin.pip:
+        requirements: /opt/alchemy/requirements-dev.txt
+        virtualenv: /opt/alchemy-tools
+        virtualenv_command: /usr/bin/python3 -m venv
+
+    - name: Copy the app requirements onto cicd
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../backend/requirements.txt"
+        dest: /opt/alchemy/requirements.txt
+        mode: "0644"
+
+    - name: Install the app libraries for the tests
+      ansible.builtin.pip:
+        requirements: /opt/alchemy/requirements.txt
+        virtualenv: /opt/alchemy-tools
+        virtualenv_command: /usr/bin/python3 -m venv
+
+    - name: Let devops and Jenkins use the scanner virtualenv
+      ansible.builtin.file:
+        path: /opt/alchemy-tools
+        owner: devops
+        group: devops
+        mode: "0755"
+        recurse: true
+
+    # Used by the Jenkins failure handler and ./alchemy rollback.
+    - name: Install rollback playbook on cicd
+      ansible.builtin.copy:
+        src: rollback.yml
+        dest: /opt/alchemy/rollback.yml
+        mode: "0644"

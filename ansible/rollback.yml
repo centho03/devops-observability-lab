@@ -1,0 +1,49 @@
+# Puts an earlier release `tag` back on the app machines. Called by the
+# Jenkins failure handler and by ./alchemy rollback.
+- name: Rollback the API
+  hosts: appserver
+  become: true
+  vars_files:
+    - /home/devops/.alchemy-secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    release_tag: "{{ tag }}"
+  tasks:
+    # previous is cleared, so a second rollback cannot jump back to the
+    # broken release.
+    - name: Record current release after rollback
+      ansible.builtin.copy:
+        dest: /etc/alchemy/release.json
+        mode: "0644"
+        content: |
+          {"current": "{{ release_tag }}", "previous": ""}
+      delegate_to: localhost
+    - name: Pull the API image
+      ansible.builtin.command: docker pull 192.168.56.15:5000/backend:{{ release_tag }}
+    - name: Start the API
+      ansible.builtin.shell: |
+        docker rm -f api || true
+        docker run -d --name api --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:8080:8080 \
+          -e ALCHEMY_VERSION={{ release_tag[:12] }} \
+          192.168.56.15:5000/backend:{{ release_tag }}
+
+- name: Rollback the sites
+  hosts: web1,web2
+  become: true
+  vars_files:
+    - /home/devops/.alchemy-secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+    release_tag: "{{ tag }}"
+  tasks:
+    - name: Pull the site image
+      ansible.builtin.command: docker pull 192.168.56.15:5000/frontend:{{ release_tag }}
+    - name: Start the site
+      ansible.builtin.shell: |
+        docker rm -f web || true
+        docker run -d --name web --hostname {{ inventory_hostname }} --restart unless-stopped \
+          -p {{ lab_ip }}:80:80 \
+          -e WEB_SERVER_NAME={{ inventory_hostname }} \
+          -e BACKEND_HOST=192.168.56.13:8080 \
+          192.168.56.15:5000/frontend:{{ release_tag }}

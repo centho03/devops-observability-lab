@@ -1,0 +1,220 @@
+# The whole lab, in order: base setup and users, application, CI/CD, agents,
+# monitoring and finally the SSH lockdown.
+- name: Set names, addresses, and the devops user
+  hosts: lab
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Set the hostname
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Add the lab names to /etc/hosts
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} LAB"
+        block: |
+          192.168.56.10 loadbalancer
+          192.168.56.11 web1
+          192.168.56.12 web2
+          192.168.56.13 appserver
+          192.168.56.15 cicd
+          192.168.56.16 monitor
+
+    - name: Give the host-only card its fixed address
+      ansible.builtin.copy:
+        dest: /etc/netplan/60-hostonly.yaml
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          network:
+            version: 2
+            ethernets:
+              lab0:
+                match:
+                  macaddress: "{{ lab_mac }}"
+                addresses:
+                  - "{{ lab_ip }}/24"
+                dhcp4: false
+      register: netplan_file
+
+    - name: Apply the address
+      ansible.builtin.command: netplan apply
+      when: netplan_file.changed
+
+    - name: Create devops
+      ansible.builtin.user:
+        name: devops
+        groups: sudo
+        append: true
+        shell: /bin/bash
+        create_home: true
+
+    - name: Install the devops key
+      ansible.posix.authorized_key:
+        user: devops
+        key: "{{ lookup('file', playbook_dir + '/../keys/devops_lab.pub') }}"
+
+    - name: Set the devops password
+      ansible.builtin.shell: printf '%s\n' 'devops:{{ devops_password }}' | chpasswd
+      no_log: true
+      changed_when: false
+
+    - name: Set a secure umask
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      loop:
+        - regexp: "^UMASK"
+          line: "UMASK\t\t027"
+        - regexp: "^USERGROUPS_ENAB"
+          line: "USERGROUPS_ENAB no"
+
+    - name: Stop a frozen package download from hanging the run
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/80-lab-network
+        mode: "0644"
+        content: |
+          Acquire::http::Pipeline-Depth "0";
+          Acquire::http::Timeout "30";
+          Acquire::Retries "3";
+
+    - name: Refresh the package lists, retrying a frozen download
+      ansible.builtin.command: timeout --kill-after=10 180 apt-get update --error-on=any
+      register: list_refresh
+      until: list_refresh is succeeded
+      retries: 4
+      delay: 10
+      changed_when: false
+
+    - name: Install update tools
+      ansible.builtin.apt:
+        name:
+          - unattended-upgrades
+          - chrony
+          - acl
+        state: present
+
+    - name: Download the updates, retrying a frozen download
+      ansible.builtin.command: timeout --kill-after=10 300 apt-get -y --download-only upgrade --with-new-pkgs
+      register: update_download
+      until: update_download is succeeded
+      retries: 4
+      delay: 10
+      changed_when: false
+
+    - name: Apply security updates
+      ansible.builtin.apt:
+        upgrade: safe
+        update_cache: false
+      register: security_upgrade
+      until: security_upgrade is succeeded
+      retries: 10
+      delay: 30
+
+    - name: Enable automatic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+
+    - name: Step the clock when it has drifted
+      ansible.builtin.lineinfile:
+        path: /etc/chrony/chrony.conf
+        regexp: "^makestep"
+        line: "makestep 1 -1"
+      notify: Restart chrony
+
+    - name: Allow SSH through the firewall
+      community.general.ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+
+    - name: Deny other incoming traffic
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Allow outgoing traffic
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Log blocked packets
+      community.general.ufw:
+        logging: "on"
+
+    - name: Enable the firewall
+      community.general.ufw:
+        state: enabled
+
+    - name: See if a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot after security updates
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+      when: reboot_required.stat.exists
+
+  handlers:
+    - name: Restart chrony
+      ansible.builtin.service:
+        name: chrony
+        state: restarted
+
+- import_playbook: app.yml
+# The build tools come first, so they exist before Jenkins can start a build.
+- import_playbook: safety.yml
+- import_playbook: jenkins.yml
+- import_playbook: agents.yml
+- import_playbook: monitoring.yml
+
+- name: Lock SSH after the rest of the lab is configured
+  hosts: lab
+  become: true
+  vars_files:
+    - ../secrets.yml
+  vars:
+    ansible_become_password: "{{ devops_password }}"
+  tasks:
+    - name: Lock the password of every other login account
+      ansible.builtin.user:
+        name: "{{ item }}"
+        password_lock: true
+      loop:
+        - root
+        - vagrant
+        - ubuntu
+
+    - name: Write the SSH lockdown
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        mode: "0644"
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          AllowUsers devops
+      register: ssh_lock
+
+    - name: Check the SSH configuration
+      ansible.builtin.command: sshd -t
+      changed_when: false
+
+    - name: Reload SSH
+      ansible.builtin.command: systemd-run --on-active=3s --collect systemctl reload ssh
+      when: ssh_lock.changed
+      changed_when: true
+
+
+

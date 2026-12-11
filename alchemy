@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# One command for the whole lab: ./alchemy doctor|up|destroy|jenkins|rollback
+# Stop on any error, on an unset variable, or on a failure inside a pipe.
+set -euo pipefail
+
+# Checks that this laptop can run the lab, without changing anything.
+doctor() {
+  local fail=0
+  local tool
+  for tool in VBoxManage vagrant python3 git ssh ssh-keygen openssl; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      echo "ok: $tool"
+    else
+      echo "missing: $tool"
+      fail=1
+    fi
+  done
+  # Memory and disk sizes in KB, read from the kernel and from df.
+  local avail_kb total_kb free_kb
+  avail_kb="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+  total_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo)"
+  free_kb="$(df -Pk . | awk 'NR==2 {print $4}')"
+  if (( total_kb < 12582912 )); then
+    echo "error: this laptop has under 12 GB of RAM, which cannot hold the six guests"
+    fail=1
+  elif (( avail_kb < 11534336 )); then
+    echo "warn: under 11 GB of RAM is free. Close other heavy apps before a later up."
+  else
+    echo "ok: memory"
+  fi
+  if (( free_kb < 20971520 )); then
+    echo "warn: under 20 GB of disk is free in this folder"
+  else
+    echo "ok: disk"
+  fi
+  # Refuse to touch VirtualBox VMs with lab names that Vagrant did not create here.
+  local name found=0
+  if command -v VBoxManage >/dev/null 2>&1; then
+    for name in loadbalancer web1 web2 appserver cicd monitor; do
+      if VBoxManage list vms | grep -q "\"${name}\""; then
+        if [[ ! -f ".vagrant/machines/${name}/virtualbox/id" ]]; then
+          echo "error: VirtualBox already has a VM named ${name} that this project did not create"
+          found=1
+        fi
+      fi
+    done
+  fi
+  if (( found == 1 )); then
+    echo "error: a foreign VM uses a lab name. doctor does not delete it."
+    fail=1
+  else
+    echo "ok: lab names are free or belong to this project"
+  fi
+  if (( fail == 0 )); then
+    echo "doctor: ready"
+    return 0
+  fi
+  echo "doctor: not ready"
+  return 1
+}
+# Run from the project folder, wherever the command is called from.
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+
+# Installs pinned Ansible and its collections in .venv, once.
+ensure_venv() {
+  if [[ ! -x .venv/bin/ansible-playbook || ! -d .venv/collections/ansible_collections/community/general || ! -d .venv/collections/ansible_collections/ansible/posix ]]; then
+    python3 -m venv .venv
+    .venv/bin/pip install 'ansible-core==2.16.14'
+    .venv/bin/ansible-galaxy collection install 'community.general:13.5.0' 'ansible.posix:2.2.2' -p .venv/collections
+  fi
+}
+# Creates the SSH key and random passwords on the first run.
+# Both stay on this laptop: keys/ and secrets.yml are ignored by Git.
+ensure_secrets() {
+  # New files are readable by this user only.
+  umask 077
+  mkdir -p keys
+  if [[ ! -f keys/devops_lab ]]; then
+    ssh-keygen -t ed25519 -f keys/devops_lab -N "" -C devops@alchemy
+  fi
+  if [[ ! -f secrets.yml ]]; then
+    cat > secrets.yml <<EOF
+devops_password: $(openssl rand -base64 18)
+jenkins_admin_password: $(openssl rand -base64 18)
+jenkins_build_token: $(openssl rand -hex 24)
+EOF
+  fi
+  grep -q '^grafana_admin_password:' secrets.yml ||
+    echo "grafana_admin_password: $(openssl rand -base64 18)" >> secrets.yml
+}
+# Adds the 'lab' Git remote on cicd; a push there starts the Jenkins pipeline.
+ensure_lab_remote() {
+  local key="$ROOT/keys/devops_lab"
+  if ! git remote get-url lab >/dev/null 2>&1; then
+    git remote add lab devops@192.168.56.15:/srv/git/alchemy.git
+  fi
+  # This Git uses core.sshCommand. remote.lab.sshCommand is ignored.
+  git config core.sshCommand "ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+}
+# Waits up to 3 minutes for a restarted VM to accept the devops login.
+wait_for_ssh() {
+  local ip="$1" tries
+  echo "waiting for ${ip} to finish booting"
+  for tries in $(seq 1 36); do
+    if ssh -i keys/devops_lab -o IdentitiesOnly=yes -o BatchMode=yes \
+      -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "devops@${ip}" true 2>/dev/null; then
+      return 0
+    fi
+    sleep 5
+  done
+  echo "warn: devops cannot log in to ${ip} yet. Continuing."
+}
+# Creates missing VMs with Vagrant and starts powered-off ones with VirtualBox.
+# VBoxManage is used for existing VMs because, after hardening, Vagrant's own
+# login (user vagrant) is locked.
+start_machines() {
+  local spec name state ip started=()
+  for spec in loadbalancer:10 web1:11 web2:12 appserver:13 cicd:15 monitor:16; do
+    name="${spec%:*}"
+    state="$(vagrant status --machine-readable "$name" | awk -F, '$3=="state" {print $4; exit}')"
+    case "$state" in
+      not_created)
+        vagrant up "$name"
+        ;;
+      poweroff | saved | aborted)
+        VBoxManage startvm "$name" --type headless
+        started+=("192.168.56.${spec#*:}")
+        ;;
+    esac
+  done
+  for ip in "${started[@]}"; do
+    wait_for_ssh "$ip"
+  done
+}
+# Full setup: tools, checks, secrets, VMs, inventory, then every playbook.
+up() {
+  ensure_venv
+  doctor
+  ensure_secrets
+  ensure_lab_remote
+  start_machines
+  python3 scripts/write-inventory.py
+  .venv/bin/ansible-playbook ansible/site.yml
+}
+# Deletes all VMs and forgets their SSH host keys, so new VMs are accepted.
+destroy() {
+  local spec name port
+  if [[ -d .vagrant ]]; then
+    for name in loadbalancer web1 web2 appserver cicd monitor; do
+      while read -r port; do
+        [[ -n "$port" ]] && ssh-keygen -f "$HOME/.ssh/known_hosts" -R "[127.0.0.1]:${port}" || true
+      done < <(vagrant port "$name" 2>/dev/null | awk '/\(host\)/ {print $4}')
+    done
+  fi
+  vagrant destroy -f
+  for spec in 192.168.56.10 192.168.56.11 192.168.56.12 192.168.56.13 192.168.56.15 192.168.56.16; do
+    ssh-keygen -f "$HOME/.ssh/known_hosts" -R "$spec" || true
+  done
+}
+# Jenkins listens only on cicd's localhost; this forwards it to 127.0.0.1:18080.
+jenkins_tunnel() {
+  ssh -N -L 18080:127.0.0.1:8080 -i keys/devops_lab -o IdentitiesOnly=yes devops@192.168.56.15
+}
+# Redeploys the previous release recorded in /etc/alchemy/release.json on cicd.
+rollback() {
+  ssh -i keys/devops_lab -o IdentitiesOnly=yes devops@192.168.56.15 \
+    'export LC_ALL=C.UTF-8; previous=$(python3 -c "import json; print(json.load(open(\"/etc/alchemy/release.json\")).get(\"previous\",\"\"))"); if [ -z "$previous" ]; then echo "No previous release."; exit 1; fi; /opt/alchemy-venv/bin/ansible-playbook -i /opt/alchemy/inventory.ini /opt/alchemy/rollback.yml -e tag="$previous"'
+}
+# Run the subcommand given as the first argument.
+case "${1:-}" in
+  doctor) doctor ;;
+  up) up ;;
+  destroy) destroy ;;
+  jenkins) jenkins_tunnel ;;
+  rollback) rollback ;;
+  *)
+    echo "usage: ./alchemy doctor|up|destroy|jenkins|rollback"
+    exit 1
+    ;;
+esac

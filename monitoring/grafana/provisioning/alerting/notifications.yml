@@ -1,0 +1,35 @@
+# Where alerts go, and how often.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: discord
+    receivers:
+      - uid: lab-discord
+        type: discord
+        settings:
+          # Filled from grafana.env, which Ansible writes from secrets.yml.
+          url: $DISCORD_WEBHOOK_URL
+  # Escalation target for severity=critical.
+  - orgId: 1
+    name: discord-critical
+    receivers:
+      - uid: lab-discord-critical
+        type: discord
+        settings:
+          url: $DISCORD_CRITICAL_WEBHOOK_URL
+
+policies:
+  - orgId: 1
+    receiver: discord
+    group_by: ["alertname", "instance"]
+    group_wait: 30s       # collect alerts that start together
+    group_interval: 2m    # wait before reporting a change in a group
+    repeat_interval: 4h   # do not repeat an unchanged alert sooner than this
+    routes:
+      # Critical alerts go to their own channel, sooner and with more reminders.
+      - receiver: discord-critical
+        object_matchers:
+          - ["severity", "=", "critical"]
+        group_wait: 10s
+        repeat_interval: 1h
